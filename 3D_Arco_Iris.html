@@ -1,0 +1,503 @@
+<!--
+	Author			Cooper Lawrence
+	Course			COSC4103: Computer Graphics
+	Assignment		Final Project
+	Due				December 3, 2025
+	
+	Description		Models color variation algorithms using 3D cubes
+					Effectively, a 3D demo of personal project Arco Iris
+	Disclaimer		Skeleton of code, along with all libraries and modules were taken from
+					Real-Time 3D Graphics with WebGL 2 (2nd Edition) by Farhad Chayour and Diego Cantor
+-->
+
+<html>
+
+<head>
+	<title>Final Project (Lawrence)</title>
+	
+	<!-- libraries -->
+	<link rel="stylesheet" href="/libraries/normalize.css">
+	<script type="text/javascript" src="/libraries/dat.gui.js"></script>
+	<script type="text/javascript" src="/libraries/gl-matrix.js"></script>
+	
+	<!-- modules -->
+	<script type="text/javascript" src="/modules/utils.js"></script>
+	<script type="text/javascript" src="/modules/Program.js"></script>
+	<script type="text/javascript" src="/modules/Scene.js"></script>
+	<script type="text/javascript" src="/modules/Axis.js"></script>
+	<script type="text/javascript" src="/modules/Floor.js"></script>
+	<script type="text/javascript" src="/modules/Camera.js"></script>
+	<script type="text/javascript" src="/modules/Controls.js"></script>
+	<script type="text/javascript" src="/modules/Transforms.js"></script>
+	
+	<script id="vertex-shader" type="x-shader/x-vertex">
+		#version 300 es
+		precision mediump float;
+		
+		uniform mat4 uModelViewMatrix;
+		uniform mat4 uProjectionMatrix;
+		uniform mat4 uNormalMatrix;
+		uniform vec4 uMaterialDiffuse;
+		uniform vec3 uTranslation;
+		uniform bool uTranslate;
+		
+		in vec3 aVertexPosition;
+		in vec3 aVertexNormal;
+		
+		out vec3 vNormal;
+		out vec4 vFinalColor;
+		
+		void main(void) {
+			// No lighting funny business
+			vFinalColor = uMaterialDiffuse;
+			
+			// Transformed vertex position
+			vec3 vecPosition = aVertexPosition;
+			if (uTranslate) {
+				vecPosition += uTranslation;
+			}
+			
+			vec4 vertex = uModelViewMatrix * vec4(vecPosition, 1.0);
+			vNormal = vec3(uNormalMatrix * vec4(aVertexNormal, 1.0));
+			
+			gl_Position = uProjectionMatrix * vertex;
+		}
+	</script>
+	
+	<script id="fragment-shader" type="x-shader/x-fragment">
+		#version 300 es
+		precision mediump float;
+		
+		in vec3 vNormal;
+		in vec4 vFinalColor;
+		
+		out vec4 fragColor;
+		
+		void main(void) {
+			fragColor = vFinalColor;
+		}
+	</script>
+	
+	<script type="text/javascript">
+		'use strict';
+		
+		const algOptions = ['Rows', 'Snake', 'Slices'],
+			MAX_WIDTH = 250, MAX_COLOR = 1000,
+			MIN_SPACING = 0.1, MAX_SPACING = 5,
+			DOLLY_STRENGTH = 1;
+		// Max width may change depending on CPU/GPU
+		// Max spacing should always be 5: that is the value for all conencting
+		
+		let
+			gl, scene, program, camera, transforms,
+			elapsedTime, initialTime,
+			fixedLight = false,
+			boxes = [],
+			maxX = 10,
+			maxY = 10,
+			maxZ = 10,
+			maxColor = 100,
+			distributeColor = true,
+			posAlg = 'Rows',
+			colAlg = 'Rows',
+			spacing = 4,
+			dollyAmount = 0,
+			sceneTime = 0,
+			animationRate = 15;
+		
+		function configure() {
+			// Configure canvas
+			const canvas = utils.getCanvas('webgl-canvas');
+			utils.autoResizeCanvas(canvas);
+			
+			// Configure gl
+			gl = utils.getGLContext(canvas);
+			gl.clearColor(0.9, 0.9, 0.9, 1);
+			gl.clearDepth(100);
+			gl.enable(gl.DEPTH_TEST);
+			gl.depthFunc(gl.LEQUAL);
+			gl.enable(gl.CULL_FACE);
+			
+			// Configure program
+			program = new Program(gl, 'vertex-shader', 'fragment-shader');
+			
+			// Configure attributes and uniforms
+			const uniforms = [
+				'uProjectionMatrix',
+				'uModelViewMatrix',
+				'uNormalMatrix',
+				'uMaterialDiffuse',
+				'uTranslation',
+				'uTranslate'];
+			
+			const attributes = [
+				'aVertexPosition',
+				'aVertexNormal'];
+			
+			program.load(attributes, uniforms);
+			
+			// Configure scene
+			scene = new Scene(gl, program);
+			
+			// Configure camera and controls
+			camera = new Camera(Camera.ORBITING_TYPE);
+			camera.goHome([0, 0, ((maxX * maxY * maxZ) ** (1/3)) + (MAX_SPACING - spacing) * 10]); // Resets camera
+			camera.setAzimuth(45);
+			camera.setElevation(-30);
+			new Controls(camera, canvas);
+			
+			// Configure transforms
+			transforms = new Transforms(gl, program, camera, canvas);
+			
+			// Create program variable that maps the uniform uTranslation
+			gl.uniform3fv(program.uTranslation, [0, 0, 0]);
+			
+			// Create program variable that maps the uniform uTranslate
+			gl.uniform1i(program.uTranslate, false);
+			
+			// Configure boxes
+			configureBoxes();
+		}
+		
+		function configureBoxes() {
+			// Reset boxes
+			boxes.length = 0;
+			
+			// Account for evenly distributed color being turning on
+			let thisMaxColor;
+			if (distributeColor)
+				thisMaxColor = Math.floor((maxX * maxY * maxZ) ** (1/3));
+			else
+				thisMaxColor = maxColor;
+			
+			// Setup variables for filling algorithm for POSition and COLor
+			const adjustX = maxX / (2 * spacing),
+				adjustY = maxY / (2 * spacing),
+				adjustZ = maxZ / (2 * spacing),
+				maxI = (maxX + 1) * (maxY + 1) * (maxZ + 1);
+			
+			const MIN_POS = [0, 0, 0], MIN_COL = [0, 0, 0],
+				MAX_POS = [maxX - 1, maxY - 1, maxZ - 1], MAX_COL = [thisMaxColor, thisMaxColor, thisMaxColor];
+			
+			let pos = [0, 0, 0], col = [0, 0, 0],
+				reversingPos = [false, false, false], reversingCol = [false, false, false],
+				totalPos = [0, 0, 0], totalCol = [0, 0, 0];
+			
+			for (let i = 0; i < maxI; i++) {
+				// Setup box
+				const box = {};
+				
+				box.position = [pos[0] / spacing - adjustX, pos[1] / spacing - adjustY, pos[2] / spacing - adjustZ];
+				box.color = [col[0] / thisMaxColor, col[1] / thisMaxColor, col[2] / thisMaxColor, 1];
+				
+				// Add box to boxes array
+				boxes.push(box);
+				
+				// Change values
+				if (posAlg == 'Rows')
+					rows(MIN_POS, MAX_POS, pos);
+				else if (posAlg == 'Snake')
+					snake(MIN_POS, MAX_POS, pos, reversingPos);
+				else if (posAlg == 'Slices')
+					slices(MIN_POS, MAX_POS, pos, totalPos);
+				
+				if (colAlg == 'Rows')
+					rows(MIN_COL, MAX_COL, col);
+				else if (colAlg == 'Snake')
+					snake(MIN_COL, MAX_COL, col, reversingCol);
+				else if (colAlg == 'Slices')
+					slices(MIN_COL, MAX_COL, col, totalCol);
+			}
+			
+			console.log('Run using {max positions: [', MAX_POS[0], ', ' , MAX_POS[1], ', ' , MAX_POS[2],
+					'] , max color: ', thisMaxColor, ', spacing: ', spacing,
+					', position algorithm: ', posAlg, ', color algorithm: ', colAlg, '}');
+		}
+		
+		/**
+		 * Modifies the given values in what might be visualized as rows when done repeatedly
+		 * Modifies every possible value within the range exactly once if the parameters are initialized properly
+		 * @param {number[]} MIN The minimum value of each dimension
+		 * @param {number[]} MAX The maximum value of each dimension
+		 * @param {number[]} values The current values to be modified
+		 *               Initially should be set to the dimension minimums
+		 * @return {boolean} Whether the final values have been reached
+		 */
+		function rows(MIN, MAX, values) {
+			values[0]++; // Increment value
+			
+			for (let i = 0; i < values.length; i++) {
+				if (values[i] > MAX[i]) { // If value exceeded limit
+					values[i] = MIN[i]; // Reset the value
+					
+					if (i < values.length - 1) // If not at the final dimension, modify the next dimension
+						values[i + 1]++;
+					else
+						return true;
+				} else // If value has not exceeded the limit, break
+					break;
+			}
+			
+			return false;
+		}
+		
+		/**
+		 * Modifies the given values in what might be visualized as snaking rows when done repeatedly
+		 * Modifies every possible value within the range exactly once if the parameters are initialized properly
+		 * @param {number[]} MIN The minimum value of each dimension
+		 * @param {number[]} MAX The maximum value of each dimension
+		 * @param {number[]} values The current values to be modified
+		 *               Initially should be set to the dimension minimums
+		 * @param {boolean[]} reversing Whether each dimension is moving in reverse
+		 *                  Initially should be a false value for each dimension
+		 * @return {boolean} Whether the final values have been reached
+		 */
+		function snake(MIN, MAX, values, reversing) {
+			values[0] += (reversing[0] ? -1 : 1); // Modify value
+
+			for (let i = 0; i < values.length; i++) {
+				if (values[i] > MAX[i] || values[i] < MIN[i]) { // If value exceeded limit
+					values[i] = (values[i] > MAX[i]) ? MAX[i] : MIN[i]; // Set the value to the limit
+					reversing[i] = !reversing[i]; // Reverse direction of this dimension
+
+					if (i < values.length - 1) // If not at the final dimension, modify the next dimension
+						values[i + 1] += (reversing[i + 1] ? -1 : 1);
+					else
+						return true;
+				} else // If value has not exceeded the limit, break
+					break;
+			}
+
+			return false;
+		}
+		
+		/**
+		 * Modifies the given values in what might be visualized as diagonal slices when done repeatedly
+		 * Modifies every possible value within the range exactly once if the parameters are initialized properly
+		 * @param {number[]} MIN The minimum value of each dimension
+		 * @param {number[]} MAX The maximum value of each dimension
+		 * @param {number[]} values The current values to be modified
+		 *               Initially should be set to the dimension minimums
+		 * @param {number[]} total The single value which each point in the current diagonal slice sums up to
+		 *              Initially the value should be 0
+		 * @return {boolean} Whether the final values have been reached
+		 */
+		function slices(MIN, MAX, values, total) {
+			let out_of_bounds;
+
+			do {
+				if (values[values.length - 1] >= MIN[values.length - 1] + total[0]) { // If far right is fully filled
+					values[0] = (MIN[0] + ++total[0]); // Reset far left to incremented total
+
+					for (let i = 1; i < values.length; i++) // Reset all other values
+						values[i] = MIN[i];
+
+					// Check if completely filled space
+					let highest_value = 0;
+					for (let i = 0; i < values.length; i++)
+						highest_value += MAX[i] - MIN[i];
+
+					if (total[0] > highest_value) {
+						for (let r = 0; r < values.length; r++)
+							values[r] = MIN[r];
+
+						total[0] = 0;
+
+						return true;
+					}
+				} else {
+					for (let i = (values.length - 2); i >= 0; i--) {
+						if (values[i] > MIN[i]) { // If the index has a value
+							// Move one of the value and whatever is in far-right over to the right
+							values[i]--;
+
+							let stored = (values[values.length - 1] - MIN[values.length - 1]);
+							values[values.length - 1] = MIN[values.length - 1];
+							values[i + 1] = (1 + stored + MIN[i + 1]);
+
+							break;
+						}
+					}
+				}
+
+				// Check the bounds
+				out_of_bounds = false;
+				for (let i = 0; i < values.length; i++)
+					if (values[i] > MAX[i]) {
+						out_of_bounds = true;
+						break;
+					}
+			} while (out_of_bounds);
+
+			return false;
+		}
+		
+		function load() {
+			// Load one box to be reused
+			scene.load('/assets/cube.json', 'box');
+		}
+		
+		function drawBox(box, cube) {
+			gl.uniform3fv(program.uTranslation, box.position);
+			gl.uniform4fv(program.uMaterialDiffuse, box.color);
+			gl.drawElements(gl.TRIANGLES, cube.indices.length, gl.UNSIGNED_SHORT, 0);
+		}
+		
+		function drawBoxes(object) {
+			gl.uniform1i(program.uTranslate, true);
+			
+			// Bind
+			gl.bindVertexArray(object.vao);
+			gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, object.ibo);
+			
+			// Iterate over boxes array and draw each one
+			boxes.forEach(dot => drawBox(dot, object));
+			
+			// Clean
+			gl.bindVertexArray(null);
+			gl.bindBuffer(gl.ARRAY_BUFFER, null);
+			gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+		}
+		
+		function draw() {
+			gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+			gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+			transforms.updatePerspective();
+			
+			try {
+				gl.uniform1i(program.uUpdateLight, fixedLight);
+				
+				// Iterate over every object in the scene
+				scene.traverse(object => {
+					transforms.calculateModelView();
+					transforms.setMatrixUniforms();
+					
+					if (object.alias === 'box') {
+						return drawBoxes(object);
+					}
+					
+					// Set uniforms
+					gl.uniform1i(program.uTranslate, false);
+					gl.uniform4fv(program.uMaterialDiffuse, object.diffuse);
+					
+					// Bind
+					gl.bindVertexArray(object.vao);
+					gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, object.ibo);
+					
+					// Draw
+					gl.cullFace(gl.BACK); // Culling to reduce lag
+					gl.drawElements(gl.LINES, object.indices.length, gl.UNSIGNED_SHORT, 0);
+					
+					// Clean
+					gl.bindVertexArray(null);
+					gl.bindBuffer(gl.ARRAY_BUFFER, null);
+					gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+				});
+			} catch (error) {
+				console.error(error);
+			}
+		}
+		
+		function updateBox(sceneTime) {
+			return;
+		}
+		
+		function animate() {
+			// Update boxes (unused)
+			// boxes.forEach(box => updateBox(sceneTime));
+			// sceneTime += 33 / 1000;
+			draw();
+		}
+		
+		function onFrame() {
+			elapsedTime = (new Date).getTime() - initialTime;
+			if (elapsedTime < animationRate) return;
+			
+			let steps = Math.floor(elapsedTime / animationRate);
+			while (steps > 0) {
+				animate();
+				steps -= 1;
+			}
+			
+			initialTime = (new Date).getTime();
+		}
+		
+		function render() {
+			initialTime = (new Date).getTime();
+			setInterval(onFrame, animationRate / 1000);
+		}
+		
+		function init() {
+			configure();
+			load();
+			render();
+			
+			initControls();
+		}
+		
+		window.onload = init;
+		
+		function initControls() {
+			utils.configureControls({
+				'Cubes along X': {
+					value: maxX,
+					min: 1, max: MAX_WIDTH, step: 1,
+					onChange: v => maxX = v
+				}, 'Cubes along Y': {
+					value: maxY,
+					min: 1, max: MAX_WIDTH, step: 1,
+					onChange: v => maxY = v
+				}, 'Cubes along Z': {
+					value: maxZ,
+					min: 1, max: MAX_WIDTH, step: 1,
+					onChange: v => maxZ = v
+				}, 'Spacing': {
+					value: 100 - (100 * (spacing - MIN_SPACING) / (MAX_SPACING - MIN_SPACING)),
+					min: 0, max: 100, step: 1,
+					onChange: v => spacing = (((100 - v) / 100) * (MAX_SPACING - MIN_SPACING)) + MIN_SPACING
+				}, 'Color Smoothness': {
+					value: maxColor,
+					min: 1, max: MAX_COLOR, step: 1,
+					onChange: v => maxColor = v
+				}, 'Distribute Smoothness': {
+					value: distributeColor,
+					onChange: v => distributeColor = v
+				}, 'Position Algorithm': {
+					value: posAlg,
+					options: algOptions,
+					onChange: v => posAlg = v
+				}, 'Color Algorithm': {
+					value: colAlg,
+					options: algOptions,
+					onChange: v => colAlg = v
+				}, 'Apply': () => configureBoxes()
+			});
+			
+			document.addEventListener('wheel', (event) => {
+				dollyAmount -= (event.deltaY / 100) * DOLLY_STRENGTH;
+				camera.dolly(dollyAmount);
+			});
+			document.addEventListener('wheel', (event) => {
+				dollyAmount -= (event.deltaY / 100) * DOLLY_STRENGTH;
+				camera.dolly(dollyAmount);
+			});
+			document.addEventListener('wheel', (event) => {
+				dollyAmount -= (event.deltaY / 100) * DOLLY_STRENGTH;
+				camera.dolly(dollyAmount);
+			});
+			document.addEventListener('wheel', (event) => {
+				dollyAmount -= (event.deltaY / 100) * DOLLY_STRENGTH;
+				camera.dolly(dollyAmount);
+			});
+		}
+		
+	</script>
+</head>
+
+<body>
+	<canvas id="webgl-canvas">
+		Your browser does not support the HTML5 canvas element.
+	</canvas>
+</body>
+
+</html>
